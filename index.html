@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Kleine Ruhe</title>
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src https://script.google.com https://script.googleusercontent.com; form-action 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; worker-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src https://script.google.com https://script.googleusercontent.com; form-action 'none'; base-uri 'none'">
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex, nofollow">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -168,6 +168,7 @@
   .alert { background: var(--warn-bg); color: var(--warn-text); border: 1px solid var(--warn-line); border-radius: 14px; padding: 16px 18px; font-size: 15px; margin: 14px 0; }
   .alert a { color: inherit; text-decoration: underline; }
   .pill { display: inline-block; background: var(--soft); border-radius: 980px; padding: 4px 12px; font-size: 13px; font-weight: 600; }
+  .offline { text-align: center; font-size: 13px; line-height: 1.35; padding: 8px 18px; color: var(--muted); border-bottom: 1px solid var(--line); }
   .toast { position: fixed; left: 50%; top: 62px; transform: translateX(-50%); z-index: 60; background: var(--tile-dark); color: var(--tile-dark-text);
     border-radius: 980px; padding: 10px 18px; font-size: 14px; box-shadow: 0 8px 30px rgba(0, 0, 0, 0.18); max-width: calc(100% - 32px); }
   .busy { position: fixed; right: 18px; bottom: 90px; z-index: 60; width: 26px; height: 26px; border-radius: 50%;
@@ -443,6 +444,120 @@ var KR = (function () {
     return data.feeds.filter(function (f) { return f.kind === 'breast'; }).sort(function (a, b) { return b.at - a.at; });
   }
 
+  /**
+   * Beginn des aktuellen Tages für die Übersichten: das Ende der letzten Nachtruhe.
+   * Während einer laufenden Nachtruhe gilt noch der Tag davor. Wurde länger keine Nachtruhe beendet, zählt ab Mitternacht.
+   */
+  function dayStart(data, now) {
+    var nights = data.intervals.filter(function (x) { return x.kind === 'night'; });
+    var open = nights.some(function (x) { return x.end === null; });
+    var last = nights.reduce(function (m, x) { return x.end !== null && x.end <= now + 1000 ? Math.max(m, x.end) : m; }, 0);
+    return now - last <= (open ? 1.5 : 1) * DAY ? last : dayBounds(dateKey(now, data.zone), data.zone)[0];
+  }
+
+  // -------------------------------------------------------------------------
+  // Abgleich: Einträge ohne Internet und Änderungen auf dem anderen Handy zusammenführen
+  // -------------------------------------------------------------------------
+
+  var LISTS = [['intervals', 'id'], ['feeds', 'id'], ['steps', 'id'], ['contexts', 'date']];
+
+  /** Vergleichstext, unabhängig von der Reihenfolge der Felder. */
+  function same(v) {
+    return JSON.stringify(v, function (k, x) {
+      if (!x || typeof x !== 'object' || Array.isArray(x)) return x;
+      var o = {}; Object.keys(x).sort().forEach(function (key) { o[key] = x[key]; });
+      return o;
+    });
+  }
+  function byKey(list, key) { var o = {}; list.forEach(function (x) { o[x[key]] = x; }); return o; }
+
+  /** Anzahl der Einträge, die sich zwischen zwei Ständen unterscheiden. */
+  function changes(a, b) {
+    var n = (same(a.profile) !== same(b.profile) ? 1 : 0) + (a.zone !== b.zone ? 1 : 0);
+    LISTS.forEach(function (l) {
+      var x = byKey(a[l[0]], l[1]), y = byKey(b[l[0]], l[1]);
+      Object.keys(y).forEach(function (k) { if (!x[k] || same(x[k]) !== same(y[k])) n++; });
+      Object.keys(x).forEach(function (k) { if (!y[k]) n++; });
+    });
+    return n;
+  }
+
+  function joinText(a, b) { return !b || a === b ? a : !a ? b : a + ' · ' + b; }
+
+  /** Löst Überschneidungen: gleiche Art wird ein Eintrag, sonst teilt der spätere Eintrag den früheren. */
+  function untangle(list) {
+    var used = byKey(list, 'id'), out = [], endOf = function (x) { return x.end === null ? Infinity : x.end; };
+    var order = function (a, b) { return a.start - b.start || (endOf(a) === endOf(b) ? 0 : endOf(a) - endOf(b)); };
+    var queue = list.map(function (x) { return JSON.parse(JSON.stringify(x)); }).sort(order);
+    while (queue.length) {
+      var x = queue.shift(), p = out[out.length - 1];
+      if (!p || endOf(p) <= x.start) { out.push(x); continue; }
+      if (p.kind === x.kind) {
+        p.end = p.end === null || x.end === null ? null : Math.max(p.end, x.end);
+        ['note', 'support', 'signals'].forEach(function (k) { p[k] = joinText(p[k], x[k]); });
+      } else if (x.start > p.start) {
+        if (p.end !== null && x.end !== null && p.end > x.end) {
+          var rest = JSON.parse(JSON.stringify(p));
+          do { rest.id += '-2'; } while (used[rest.id]);
+          used[rest.id] = rest; rest.start = x.end; queue.push(rest); queue.sort(order);
+        }
+        p.end = x.start; out.push(x);
+      } else if (p.end !== null && endOf(x) > p.end) {
+        x.start = p.end; queue.push(x); queue.sort(order);
+      }
+    }
+    return out;
+  }
+
+  /** Es kann nur eine Stillmahlzeit laufen: gleiche Seite zusammenlegen, sonst endet die frühere beim Beginn der späteren. */
+  function settleNursing(feeds) {
+    var open = feeds.filter(function (f) { return f.kind === 'breast' && f.end === null; }).sort(function (a, b) { return a.at - b.at; });
+    var drop = {};
+    for (var i = open.length - 1; i > 0; i--) {
+      var f = open[i - 1], later = open[i];
+      if (feedSide(f) === feedSide(later)) {
+        f.note = joinText(f.note, later.note);
+        if (!f.pauses && later.pauses) f.pauses = later.pauses;
+        drop[later.id] = true;
+      } else {
+        f.end = Math.max(later.at, f.at + 1);
+        if (f.pauses) {
+          f.pauses = f.pauses.filter(function (p) { return p.start < f.end; });
+          f.pauses.forEach(function (p) { p.end = p.end === null ? f.end : Math.min(p.end, f.end); });
+          if (!f.pauses.length) delete f.pauses;
+        }
+      }
+    }
+    return feeds.filter(function (x) { return !drop[x.id]; });
+  }
+
+  /**
+   * Führt den Stand dieses Handys (mine) mit dem aktuellen Stand im Google Sheet (theirs) zusammen.
+   * base ist der letzte gemeinsame Stand. Nur was hier geändert wurde, wird übertragen; alles andere bleibt wie im Sheet.
+   */
+  function merge(base, mine, theirs, now) {
+    if (now == null) now = Date.now();
+    var out = JSON.parse(JSON.stringify(theirs)), my = JSON.parse(JSON.stringify(mine));
+    if (same(base.profile) !== same(my.profile)) out.profile = my.profile;
+    if (base.zone !== my.zone) out.zone = my.zone;
+    LISTS.forEach(function (l) {
+      var name = l[0], key = l[1], b = byKey(base[name], key), m = byKey(my[name], key), touched = {};
+      my[name].forEach(function (x) { if (!b[x[key]] || same(b[x[key]]) !== same(x)) touched[x[key]] = true; });
+      base[name].forEach(function (x) { if (!m[x[key]]) touched[x[key]] = true; });
+      out[name] = out[name].filter(function (x) { return !touched[x[key]]; })
+        .concat(my[name].filter(function (x) { return touched[x[key]]; }));
+    });
+    var night = function (x) { return x.kind === 'night'; };
+    out.intervals = untangle(out.intervals.filter(function (x) { return !night(x); })).concat(untangle(out.intervals.filter(night)));
+    out.feeds = settleNursing(out.feeds);
+    out.steps.filter(function (s) { return s.status === 'active'; }).sort(function (a, b) { return b.start - a.start; })
+      .slice(1).forEach(function (s) { s.status = 'ended'; });
+    out = invalidateChanges(theirs, out, now);
+    out.contexts.forEach(function (c) { if (c.complete && !stats(out, c.date, now).complete) c.complete = false; });
+    // Die Uhren zweier Handys gehen nicht auf die Sekunde gleich.
+    return validate(out, now + 300000);
+  }
+
   function completeDays(data, now) {
     return data.contexts.filter(function (x) { return stats(data, x.date, now).complete; })
       .map(function (x) { return x.date; }).sort();
@@ -666,7 +781,7 @@ var KR = (function () {
   return {
     emptyData: emptyData, uid: uid, dateKey: dateKey, shiftDay: shiftDay, wallTime: wallTime, localInput: localInput,
     feedSide: feedSide, nursing: nursing, nursingRunning: nursingRunning, toggleNursing: toggleNursing,
-    openPause: openPause, pauseMs: pauseMs, nursingMs: nursingMs, togglePause: togglePause, dayBounds: dayBounds, duration: duration, clock: clock, stats: stats, completeDays: completeDays, validate: validate,
+    openPause: openPause, pauseMs: pauseMs, nursingMs: nursingMs, togglePause: togglePause, dayStart: dayStart, changes: changes, merge: merge, dayBounds: dayBounds, duration: duration, clock: clock, stats: stats, completeDays: completeDays, validate: validate,
     parseBackup: parseBackup, invalidateChanges: invalidateChanges, rules: rules, rule: rule, sources: sources,
     guidance: guidance, comparison: comparison, average: average, decimal: decimal,
     FEEDING: FEEDING, FOCUS: FOCUS, FEASIBLE: FEASIBLE,
@@ -704,15 +819,16 @@ var KR = (function () {
   function call(name, args) {
     if (!server) return Promise.reject(new Error('Der Link ist unvollständig. Bitte den ganzen Link aus der Nachricht öffnen.'));
     // text/plain vermeidet eine Vorabfrage, die Apps Script nicht beantwortet.
+    var abort = new AbortController(), timer = setTimeout(function () { abort.abort(); }, 45000);
     return fetch('https://script.google.com/macros/s/' + server + '/exec', {
       method: 'POST', credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'follow',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ fn: name, args: args })
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ fn: name, args: args }), signal: abort.signal
     }).then(function (r) {
-      if (!r.ok) throw new Error('Google antwortet gerade nicht (' + r.status + '). Bitte gleich noch einmal versuchen.');
-      return r.json().catch(function () { throw new Error('Google antwortet gerade nicht. Bitte gleich noch einmal versuchen.'); });
+      if (!r.ok) throw new Error('NET: Google antwortet gerade nicht (' + r.status + '). Bitte gleich noch einmal versuchen.');
+      return r.json().catch(function () { throw new Error('NET: Google antwortet gerade nicht. Bitte gleich noch einmal versuchen.'); });
     }, function () {
-      throw new Error('Keine Verbindung. Bitte Internet prüfen und noch einmal versuchen.');
-    }).then(function (res) {
+      throw new Error('NET: Keine Verbindung. Bitte Internet prüfen und noch einmal versuchen.');
+    }).finally(function () { clearTimeout(timer); }).then(function (res) {
       if (!res.ok) throw new Error(res.error);
       return res.result;
     });
@@ -728,6 +844,10 @@ var KR = (function () {
     });
     return r;
   }
+
+  // Oberfläche auf dem Handy bereithalten, damit sie auch im Flugmodus aufgeht.
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(function () {});
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(function () {});
 
   window.google = { script: {
     run: runner(null, null),
@@ -750,7 +870,8 @@ var KR = (function () {
   };
 
   var S = {
-    token: null, data: null, booting: true, allNursing: false, allSleep: false, loading: false, busy: false, error: '', message: '',
+    token: null, data: null, booting: true, allNursing: false, allSleep: false, busy: false, error: '', message: '',
+    base: null, pending: false, syncing: false, offline: false, unsafe: false,
     now: Date.now(), day: '', tab: 'today', modal: null, confirm: null, dark: store.get('dark') === '1', loginError: ''
   };
   var msgTimer = null;
@@ -793,7 +914,7 @@ var KR = (function () {
   }
 
   function cleanError(e) {
-    return String(e && e.message || e).replace(/^(Error|Exception):\s*/, '').replace(/^(AUTH|CONFLICT):\s*/, '');
+    return String(e && e.message || e).replace(/^(Error|Exception):\s*/, '').replace(/^(AUTH|CONFLICT|NET):\s*/, '');
   }
 
   function toast(text) {
@@ -811,20 +932,98 @@ var KR = (function () {
   // -------------------------------------------------------------------------
 
   function handleServerError(e) {
-    var m = String(e && e.message || e);
-    if (m.indexOf('AUTH:') >= 0) { logoutLocal(); return; }
-    if (m.indexOf('CONFLICT:') >= 0) { S.error = cleanError(e); load(); return; }
+    if (String(e && e.message || e).indexOf('AUTH:') >= 0) { logoutLocal(); return; }
     S.error = cleanError(e);
   }
 
-  function load() {
-    S.loading = true; render();
-    return server('apiLoad', S.token).then(function (text) {
-      var d = JSON.parse(text);
-      S.data = d; S.loading = false;
-      if (!S.day) S.day = KR.dateKey(Date.now(), d.zone);
-      render();
-    }).catch(function (e) { S.loading = false; handleServerError(e); render(); });
+  function isOffline() { return S.offline || navigator.onLine === false; }
+
+  /*
+   * Jeder Eintrag gilt sofort auf diesem Handy und wird im Hintergrund ins Google Sheet übertragen.
+   * S.data = Stand auf dem Handy, S.base = letzter gemeinsamer Stand mit dem Sheet, S.pending = noch nicht übertragen.
+   * Beide liegen auch im Speicher des Handys, damit ohne Internet und nach dem Schließen nichts verloren geht.
+   */
+  function persist() {
+    try {
+      localStorage.setItem('kr.diary', JSON.stringify({ server: store.get('server') || '', base: S.base, data: S.pending ? S.data : null }));
+      S.unsafe = false;
+    } catch (e) { S.unsafe = true; }
+  }
+
+  function restoreDiary() {
+    try {
+      var c = JSON.parse(store.get('diary'));
+      if (!c || !c.base || c.server !== (store.get('server') || '')) return;
+      S.base = c.base; S.data = c.data || c.base; S.pending = !!c.data;
+      if (!S.day) S.day = KR.dateKey(Date.now(), S.data.zone);
+    } catch (e) {}
+  }
+
+  /** Zeichnet nach dem Abgleich neu, aber nie über ein offenes Formular hinweg. */
+  function renderQuiet() {
+    var typing = document.activeElement && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
+    if (S.data && (S.modal || S.confirm || typing)) return;
+    render();
+  }
+
+  var syncRun = null, syncAgain = false;
+
+  /** Überträgt offene Einträge und holt den aktuellen Stand. Läuft immer nur einmal gleichzeitig. */
+  function sync() {
+    if (!S.token) return Promise.resolve();
+    if (syncRun) { syncAgain = true; return syncRun; }
+    var token = S.token, tries = 0;
+    var call = function () {
+      return server.apply(null, arguments).then(function (r) { if (S.token !== token) throw new Error('STALE'); return r; });
+    };
+    var fetchLatest = function () {
+      return call('apiLoad', token).then(function (text) {
+        var latest = JSON.parse(text);
+        if (S.data && S.pending) {
+          S.data = KR.merge(S.base, S.data, latest);
+          S.pending = KR.changes(latest, S.data) > 0;
+        } else S.data = latest;
+        S.base = latest;
+        if (!S.day) S.day = KR.dateKey(Date.now(), latest.zone);
+        persist();
+      });
+    };
+    var step = function () {
+      if (!S.pending) return fetchLatest().then(function () { return S.pending ? step() : null; });
+      if (++tries > 5) throw new Error('NET: Der Abgleich dauert gerade länger.');
+      var sent = S.data;
+      return call('apiSave', token, JSON.stringify(sent), S.base.revision, summaryRows(sent)).then(function (rev) {
+        var saved = copy(sent); saved.revision = rev; S.base = saved;
+        if (S.data === sent) { S.data = saved; S.pending = false; }
+        else { S.data.revision = rev; S.pending = KR.changes(saved, S.data) > 0; }
+        persist();
+        return S.pending ? step() : null;
+      }, function (e) {
+        // Auf dem anderen Handy wurde etwas eingetragen: Stand holen, zusammenführen, noch einmal übertragen.
+        if (String(e.message).indexOf('CONFLICT:') < 0) throw e;
+        return fetchLatest().then(function () { return S.pending ? step() : null; });
+      });
+    };
+    S.syncing = true; renderQuiet();
+    syncRun = Promise.resolve().then(step).then(function () { S.offline = false; }, function (e) {
+      var m = String(e && e.message || e);
+      if (m.indexOf('STALE') >= 0) return;
+      if (/NET:|NetworkError/.test(m)) { S.offline = true; if (!S.data) S.error = cleanError(e); return; }
+      handleServerError(e);
+    }).then(function () {
+      var again = syncAgain && !S.offline; syncRun = null; syncAgain = false; S.syncing = false;
+      renderQuiet();
+      if (again) return sync();
+    });
+    return syncRun;
+  }
+
+  /** Schmaler Hinweis, solange kein Internet da ist. */
+  function offlineBar() {
+    if (!isOffline()) return '';
+    var n = S.pending ? KR.changes(S.base, S.data) : 0;
+    return '<div class="offline" role="status">Ohne Internet · ' + (S.unsafe && n ? 'Bitte die App offen lassen, bis die Verbindung zurück ist.' :
+      n ? (n === 1 ? '1 Änderung wird' : n + ' Änderungen werden') + ' nachgetragen' : 'Eintragen geht trotzdem') + '</div>';
   }
 
   /**
@@ -844,7 +1043,7 @@ var KR = (function () {
       S.token = urlToken || store.get('token');
       if (!S.token) { render(); return; }
       if (!urlToken) rememberInUrl(S.token);
-      load();
+      restoreDiary(); render(); sync();
     };
     try {
       google.script.url.getLocation(function (loc) { start(loc && loc.parameter ? loc.parameter.k : null); });
@@ -855,13 +1054,15 @@ var KR = (function () {
     S.loginError = ''; S.busy = true; render();
     server('apiLogin', code, urlToken || store.get('last')).then(function (token) {
       S.token = token; store.set('token', token); store.set('last', token); urlToken = token; rememberInUrl(token);
-      S.busy = false; load();
+      S.busy = false; restoreDiary(); render(); sync();
     }).catch(function (e) { S.busy = false; S.loginError = cleanError(e); render(); });
   }
 
   /** Zugang verloren (abgemeldet, neuer Code): Code erneut abfragen, die Adresse aber behalten. */
   function logoutLocal() {
-    S.token = null; store.set('token', null); S.data = null; S.modal = null; S.confirm = null; render();
+    // Noch nicht übertragene Einträge bleiben gespeichert und werden nach der nächsten Anmeldung nachgetragen.
+    if (!S.pending) store.set('diary', null);
+    S.token = null; store.set('token', null); S.data = null; S.base = null; S.pending = false; S.offline = false; S.modal = null; S.confirm = null; render();
   }
 
   function summaryRows(d) {
@@ -873,7 +1074,7 @@ var KR = (function () {
     return Object.keys(days).sort().map(function (day) { return KR.stats(d, day, Date.now()); });
   }
 
-  /** Prüft, speichert im Google Sheet und übernimmt die neue Revision. */
+  /** Prüft und übernimmt eine Änderung sofort auf diesem Handy; die Übertragung läuft im Hintergrund. */
   function commit(next, text, invalidate) {
     if (S.busy) return Promise.resolve(false);
     S.error = '';
@@ -882,11 +1083,9 @@ var KR = (function () {
       clean = invalidate === false ? next : KR.invalidateChanges(S.data, next);
       KR.validate(clean);
     } catch (e) { S.error = cleanError(e); render(); return Promise.resolve(false); }
-    S.busy = true; render();
-    return server('apiSave', S.token, JSON.stringify(clean), S.data.revision, summaryRows(clean)).then(function (rev) {
-      clean.revision = rev; S.data = clean; S.busy = false; S.now = Date.now();
-      toast(text || 'Gespeichert'); render(); return true;
-    }).catch(function (e) { S.busy = false; handleServerError(e); render(); return false; });
+    S.data = clean; S.pending = true; S.now = Date.now(); persist();
+    toast(text || 'Gespeichert'); render(); sync();
+    return Promise.resolve(true);
   }
 
   // -------------------------------------------------------------------------
@@ -1052,8 +1251,8 @@ var KR = (function () {
         return '<button data-act="nurse" data-side="' + side + '" class="' + (on ? 'on' : '') + '" aria-pressed="' + (on ? 'true' : 'false') + '"' + (S.busy ? ' disabled' : '') +
           '><span class="ico">' + (on ? '■' : ICONS.breast) + '</span>' + (on ? 'Ende ' : 'Stillen ') + side + '</button>';
       };
-      h += '<div class="quick">' + nurse('L') + nurse('R') + (asleep ? '<button data-act="end-sleep" class="on" aria-label="Schlaf beenden"' + (S.busy ? ' disabled' : '') + '><span class="ico">■</span>Ende</button>'
-          : q('state', 'sleep', 'Schläft')) + q('entry', 'bottle', 'Fläschchen') +
+      h += '<div class="quick">' + nurse('L') + nurse('R') + q('entry', 'bottle', 'Fläschchen') + (asleep ? '<button data-act="end-sleep" class="on" aria-label="Schlaf beenden"' + (S.busy ? ' disabled' : '') + '><span class="ico">■</span>Ende</button>'
+          : q('state', 'sleep', 'Schläft')) +
         (nr ? '<button class="pause" data-act="pause"' + (S.busy ? ' disabled' : '') + '>' + (KR.openPause(nr) ? '▶︎ Weiter trinken' : '❙❙ Pause') + '</button>' : '') + '</div>';
     }
     h += '<div class="night-row"><button class="link" data-act="night"' + (S.busy ? ' disabled' : '') + '>' +
@@ -1109,13 +1308,14 @@ var KR = (function () {
     return h + steps;
   }
 
-  /** Stillübersicht: nur Stillmahlzeiten, die neueste zuoberst. */
+  /** Stillübersicht: Stillmahlzeiten seit dem Ende der letzten Nachtruhe, die neueste zuoberst. */
   function viewNursing() {
     if (!S.data.profile) return '';
-    var list = KR.nursing(S.data), z = zone(), LIMIT = 8;
+    var all = KR.nursing(S.data), z = zone(), LIMIT = 8, from = KR.dayStart(S.data, S.now);
+    var list = all.filter(function (f) { return f.at >= from || f.end === null || f.end > from; });
     var h = '<section class="tile"><div class="spread"><h2>Stillübersicht</h2>' +
-      (list.length ? '<span class="small">' + (KR.nursingRunning(S.data) ? 'Läuft gerade' : 'Zuletzt vor ' + KR.duration(S.now - list[0].at)) + '</span>' : '') + '</div>';
-    if (!list.length) return h + '<p class="muted" style="margin-bottom:0">Noch keine Stillmahlzeit eingetragen.</p></section>';
+      (all.length ? '<span class="small">' + (KR.nursingRunning(S.data) ? 'Läuft gerade' : 'Zuletzt vor ' + KR.duration(S.now - all[0].at)) + '</span>' : '') + '</div>';
+    if (!list.length) return h + '<p class="muted" style="margin-bottom:0">Heute noch keine Stillmahlzeit eingetragen.</p></section>';
     h += '<div class="nursing">' + (S.allNursing ? list : list.slice(0, LIMIT)).map(function (f) {
       var side = KR.feedSide(f), note = noteOf(f);
       return '<button class="nurse" data-act="edit" data-id="' + esc(f.id) + '"><span class="side">' + (side || '–') + '</span>' +
@@ -1133,14 +1333,15 @@ var KR = (function () {
     return d === t ? 'Heute' : d === KR.shiftDay(t, -1) ? 'Gestern' : fmtDay(d, { weekday: 'short', day: '2-digit', month: '2-digit' });
   }
 
-  /** Schlafübersicht: nur Schlaf, der neueste zuoberst. */
+  /** Schlafübersicht: Schlaf seit dem Ende der letzten Nachtruhe, der neueste zuoberst. */
   function viewSleeps() {
     if (!S.data.profile) return '';
-    var z = zone(), LIMIT = 8;
-    var list = S.data.intervals.filter(function (x) { return x.kind === 'sleep'; }).sort(function (a, b) { return b.start - a.start; });
+    var z = zone(), LIMIT = 8, from = KR.dayStart(S.data, S.now);
+    var all = S.data.intervals.filter(function (x) { return x.kind === 'sleep'; }).sort(function (a, b) { return b.start - a.start; });
+    var list = all.filter(function (x) { return x.end === null || x.end > from; });
     var h = '<section class="tile"><div class="spread"><h2>Schlafübersicht</h2>' +
-      (list.length ? '<span class="small">' + (list[0].end === null ? 'Schläft gerade' : 'Zuletzt vor ' + KR.duration(S.now - list[0].end)) + '</span>' : '') + '</div>';
-    if (!list.length) return h + '<p class="muted" style="margin-bottom:0">Noch kein Schlaf eingetragen.</p></section>';
+      (all.length ? '<span class="small">' + (all[0].end === null ? 'Schläft gerade' : 'Zuletzt vor ' + KR.duration(S.now - all[0].end)) + '</span>' : '') + '</div>';
+    if (!list.length) return h + '<p class="muted" style="margin-bottom:0">Heute noch kein Schlaf eingetragen.</p></section>';
     h += '<div class="nursing">' + (S.allSleep ? list : list.slice(0, LIMIT)).map(function (x) {
       return '<button class="nurse" data-act="edit" data-id="' + esc(x.id) + '"><span class="side">' + ICONS.sleep + '</span>' +
         '<span class="main"><strong>' + KR.clock(x.start, z) + ' – ' + (x.end === null ? 'läuft' : KR.clock(x.end, z)) + '</strong>' +
@@ -1265,7 +1466,7 @@ var KR = (function () {
       '<form data-form="code" class="row" style="margin-top:12px"><input class="input" style="flex:1;min-width:140px" name="code" type="password" inputmode="numeric" minlength="4" placeholder="Neuer Code" aria-label="Neuer Zugangscode">' +
       '<button class="btn gray"' + (S.busy ? ' disabled' : '') + '>Ändern</button></form>' +
       '<button class="link small" style="margin-top:14px" data-act="logout">Auf diesem Gerät abmelden</button></section></div></div>' +
-      '<section class="tile"><h2>Eure Daten</h2><p class="muted">Das Tagebuch wird bei jeder Änderung in eurem privaten Google Sheet „Kleine Ruhe – Daten“ gespeichert. Alle angemeldeten Geräte sehen denselben Stand.</p>' +
+      '<section class="tile"><h2>Eure Daten</h2><p class="muted">Das Tagebuch wird bei jeder Änderung in eurem privaten Google Sheet „Kleine Ruhe – Daten“ gespeichert. Alle angemeldeten Geräte sehen denselben Stand. Ohne Internet, etwa im Flugmodus, bleiben Einträge auf diesem Handy und werden automatisch nachgetragen.</p>' +
       '<div class="row" style="margin-top:16px"><button class="btn secondary" data-act="export">Sicherung herunterladen</button>' +
       '<label class="btn secondary">Sicherung wiederherstellen<input type="file" accept=".json,application/json" data-act="import" hidden></label>' +
       '<button class="btn danger" data-act="delete-all"' + (S.busy ? ' disabled' : '') + '>Alle Daten löschen</button></div>' +
@@ -1453,7 +1654,7 @@ var KR = (function () {
     var scrollY = window.scrollY;
     root.innerHTML = '<nav class="globalnav"><div class="inner"><span class="brand">' + MOON + 'Kleine Ruhe</span><div class="navlinks">' +
       tabs.map(function (t) { return '<button data-act="tab" data-tab="' + t[0] + '" class="' + (S.tab === t[0] ? 'on' : '') + '">' + t[1] + '</button>'; }).join('') +
-      '</div><button class="navicon" data-act="toggle-dark" aria-label="' + (S.dark ? 'Helle Ansicht' : 'Nachtansicht') + '">' + (S.dark ? '☀︎' : '☾') + '</button></div></nav>' +
+      '</div><button class="navicon" data-act="toggle-dark" aria-label="' + (S.dark ? 'Helle Ansicht' : 'Nachtansicht') + '">' + (S.dark ? '☀︎' : '☾') + '</button></div></nav>' + offlineBar() +
       (S.error && !S.modal ? '<div class="wrap" style="padding-bottom:0"><div class="alert" role="alert">' + esc(S.error) + ' <button class="link small" data-act="dismiss-error">Schließen</button></div></div>' : '') +
       '<main class="wrap">' + views[S.tab]() + '<footer class="foot">In eurem Tempo. Mit Nähe und Vertrauen.</footer></main>' +
       '<nav class="tabbar">' + tabs.map(function (t) {
@@ -1470,7 +1671,7 @@ var KR = (function () {
     }
     if (S.confirm) html += confirmView();
     if (S.message) html += '<div class="toast" role="status">✓ ' + esc(S.message) + '</div>';
-    if (S.busy) html += '<div class="busy" aria-label="Wird gespeichert"></div>';
+    if (S.busy || (S.pending && S.syncing)) html += '<div class="busy" aria-label="Wird gespeichert"></div>';
     var sheetEl = overlay.querySelector('.sheet'), sheetScroll = sheetEl ? sheetEl.scrollTop : 0, hadSheet = !!sheetEl;
     overlay.innerHTML = html;
     var newSheet = overlay.querySelector('.sheet');
@@ -1522,7 +1723,7 @@ var KR = (function () {
       case 'day-next': if (selected() < today()) { S.day = KR.shiftDay(selected(), 1); render(); } break;
       case 'goto-day': S.day = el.getAttribute('data-day'); S.tab = 'today'; render(); window.scrollTo(0, 0); break;
       case 'dismiss-error': S.error = ''; render(); break;
-      case 'reload': S.error = ''; load(); break;
+      case 'reload': S.error = ''; render(); sync(); break;
       case 'burden-clear':
         var form = el.closest('form'); formDraft(form); S.modal.extra.draft.burden = null; render(); break;
       case 'start-step':
@@ -1548,6 +1749,7 @@ var KR = (function () {
           return commit(n4, 'Tagesnotiz gelöscht', false).then(function (ok) { if (ok) S.modal = null; return ok; });
         }, 'Löschen'); break;
       case 'delete-all':
+        if (isOffline()) { S.error = 'Alles löschen geht nur mit Internet.'; render(); window.scrollTo(0, 0); break; }
         ask('Alle Daten löschen?', 'Babyprofil, Tagebuch und Begleitung werden für alle Geräte aus dem Google Sheet entfernt. Ohne Sicherung können sie nicht wiederhergestellt werden.', function () {
           var n5 = KR.emptyData(S.data.zone); n5.revision = S.data.revision;
           return commit(n5, 'Alle Daten gelöscht', false).then(function (ok) { if (ok) { S.day = today(); S.tab = 'today'; } return ok; });
@@ -1559,7 +1761,8 @@ var KR = (function () {
         setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
         toast('Sicherung erstellt. Sie enthält persönliche Daten.'); render(); break;
       case 'logout':
-        ask('Auf diesem Gerät abmelden?', 'Die Daten bleiben im Google Sheet. Zum erneuten Öffnen wird der Zugangscode gebraucht.', function () {
+        ask('Auf diesem Gerät abmelden?', (S.pending ? 'Achtung: Einige Einträge sind noch nicht übertragen. Sie bleiben auf diesem Handy und werden nach der nächsten Anmeldung nachgetragen. ' : '') +
+          'Die Daten bleiben im Google Sheet. Zum erneuten Öffnen wird der Zugangscode gebraucht.', function () {
           server('apiLogout', S.token).catch(function () {}); logoutLocal(); return Promise.resolve(true);
         }, 'Abmelden'); break;
       case 'confirm-no': if (!S.busy) { S.confirm = null; render(); } break;
@@ -1576,6 +1779,7 @@ var KR = (function () {
     if (act === 'import') {
       var file = el.files && el.files[0]; el.value = '';
       if (!file) return;
+      if (isOffline()) { S.error = 'Eine Sicherung lässt sich nur mit Internet wiederherstellen.'; render(); window.scrollTo(0, 0); return; }
       if (file.size > 10000000) { S.error = 'Die Sicherung ist zu groß.'; render(); return; }
       file.text().then(function (text) {
         var imported = KR.parseBackup(text);
@@ -1680,10 +1884,13 @@ var KR = (function () {
     S.now = Date.now();
     var typing = document.activeElement && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
     if (S.data && !S.modal && !S.confirm && !S.busy && !typing) render();
+    if ((S.pending || S.offline) && document.visibilityState === 'visible') sync();
   }, 30000);
   document.addEventListener('visibilitychange', function () {
-    if (document.visibilityState === 'visible' && S.token && S.data && !S.modal && !S.busy) load();
+    if (document.visibilityState === 'visible') { S.now = Date.now(); sync(); }
   });
+  window.addEventListener('online', sync);
+  window.addEventListener('offline', renderQuiet);
 
   boot();
 })();
