@@ -448,7 +448,7 @@ var KR = (function () {
   }
 
   /**
-   * Zeitraum eines Tages für Still- und Schlafübersicht: vom Ende der Nachtruhe bis zum Ende der nächsten.
+   * Zeitraum eines Tages für Mahlzeiten- und Schlafübersicht: vom Ende der Nachtruhe bis zum Ende der nächsten.
    * Der heutige Tag und ein Tag, dessen Nacht noch läuft, sind nach hinten offen.
    */
   function dayWindow(data, day, now) {
@@ -459,18 +459,24 @@ var KR = (function () {
   }
 
   /**
-   * Stillmahlzeiten eines Tages, die neueste zuerst. before ist die letzte Mahlzeit davor (höchstens 24 Stunden),
-   * damit die zuletzt gegebene Seite sichtbar bleibt; inNight sagt, ob sie in einer Nachtruhe lag.
+   * Mahlzeiten eines Tages (Stillen und Fläschchen), die neueste zuerst. before enthält die letzte Stillmahlzeit davor
+   * (höchstens 24 Stunden), damit die zuletzt gegebene Seite sichtbar bleibt, und ein Fläschchen, falls danach noch eines kam.
+   * inNight sagt, ob before ganz in einer Nachtruhe lag. breast, left, right, ms und timed zählen nur das Stillen.
    */
   function nursingDay(data, day, now) {
-    var w = dayWindow(data, day, now), all = nursing(data);
+    var w = dayWindow(data, day, now), all = data.feeds.slice().sort(function (a, b) { return b.at - a.at; });
+    var isBreast = function (f) { return f.kind === 'breast'; };
     var list = all.filter(function (f) { return f.at < w[1] && (f.at >= w[0] || (f.end === null && w[1] === Infinity)); });
-    var before = all.filter(function (f) { return f.at < w[0] && f.at >= w[0] - DAY && list.indexOf(f) < 0; })[0] || null;
-    var count = function (side) { return list.filter(function (f) { return feedSide(f) === side; }).length; };
-    return { list: list, before: before, left: count('L'), right: count('R'),
-      inNight: !!before && data.intervals.some(function (x) { return x.kind === 'night' && x.start <= before.at && (x.end === null || x.end > before.at); }),
-      ms: list.reduce(function (sum, f) { return sum + (nursingMs(f, now) || 0); }, 0),
-      timed: list.filter(function (f) { return f.end !== undefined; }).length };
+    var earlier = all.filter(function (f) { return f.at < w[0] && f.at >= w[0] - DAY && list.indexOf(f) < 0; });
+    var before = earlier.filter(function (f, i) { return isBreast(f) ? f === earlier.filter(isBreast)[0] : i === 0; });
+    var breast = list.filter(isBreast);
+    var count = function (side) { return breast.filter(function (f) { return feedSide(f) === side; }).length; };
+    return { list: list, before: before, breast: breast.length, left: count('L'), right: count('R'),
+      inNight: before.length > 0 && before.every(function (f) {
+        return data.intervals.some(function (x) { return x.kind === 'night' && x.start <= f.at && (x.end === null || x.end > f.at); });
+      }),
+      ms: breast.reduce(function (sum, f) { return sum + (nursingMs(f, now) || 0); }, 0),
+      timed: breast.filter(function (f) { return f.end !== undefined; }).length };
   }
 
   /** Schlafzeiten eines Tages, die neueste zuerst. */
@@ -1359,25 +1365,28 @@ var KR = (function () {
       viewNursing(day) + viewSleeps(day) + '<div class="section-head"><h2>Der Tag im Überblick</h2></div>' + dayDetails(day);
   }
 
-  /** Eine Zeile der Stillübersicht. */
+  /** Eine Zeile der Mahlzeitenübersicht: Stillen mit Seite oder Fläschchen mit Menge. */
   function nursingRow(f) {
-    var side = KR.feedSide(f), note = noteOf(f), z = zone();
+    var bottle = f.kind === 'bottle', side = bottle ? ICONS.bottle : KR.feedSide(f), note = noteOf(f), z = zone();
     return '<button class="nurse" data-act="edit" data-id="' + esc(f.id) + '"><span class="side">' + (side || '–') + '</span>' +
       '<span class="main"><strong>' + KR.clock(f.at, z) + ('end' in f ? ' – ' + (f.end ? KR.clock(f.end, z) : 'läuft') : ' Uhr') + '</strong>' +
+      (bottle ? '<span class="note">' + LABELS.bottle + (f.amount ? ' · ' + KR.decimal(f.amount) + ' ml' : '') + '</span>' : '') +
       ('end' in f ? '<span class="note">' + nursingDetail(f) + '</span>' : '') + (note ? '<span class="note">' + esc(note) + '</span>' : '') + '</span>' +
       '<span class="small">' + esc(dayName(f.at)) + '</span></button>';
   }
 
-  /** Stillübersicht eines Tages, die neueste Mahlzeit zuoberst; darunter die letzte der Nacht davor. */
+  /** Mahlzeitenübersicht eines Tages, Stillen und Fläschchen, die neueste Mahlzeit zuoberst; darunter die letzte der Nacht davor. */
   function viewNursing(day) {
     if (!S.data.profile) return '';
-    var now = day === today(), n = KR.nursingDay(S.data, day, S.now), list = n.list, LIMIT = now ? 8 : Infinity, all = now ? KR.nursing(S.data) : [];
-    var h = '<section class="tile"><div class="spread"><h2>Stillübersicht</h2>' +
-      (all.length ? '<span class="small">' + (KR.nursingRunning(S.data) ? 'Läuft gerade' : 'Zuletzt vor ' + KR.duration(S.now - all[0].at)) + '</span>' : '') + '</div>';
+    var now = day === today(), n = KR.nursingDay(S.data, day, S.now), list = n.list, LIMIT = now ? 8 : Infinity, 
+      last = now ? S.data.feeds.reduce(function (m, f) { return Math.max(m, f.at); }, 0) : 0, before = n.before;
+    var h = '<section class="tile"><div class="spread"><h2>Mahlzeitenübersicht</h2>' +
+      (last ? '<span class="small">' + (KR.nursingRunning(S.data) ? 'Läuft gerade' : 'Zuletzt vor ' + KR.duration(S.now - last)) + '</span>' : '') + '</div>';
     h += list.length ? '<div class="nursing">' + (S.allNursing ? list : list.slice(0, LIMIT)).map(nursingRow).join('') + '</div>'
-      : '<p class="muted"' + (n.before ? '' : ' style="margin-bottom:0"') + '>' + (now ? 'Heute noch keine' : 'Keine') + ' Stillmahlzeit eingetragen.</p>';
+      : '<p class="muted"' + (before.length ? '' : ' style="margin-bottom:0"') + '>' + (now ? 'Heute noch keine' : 'Keine') + ' Mahlzeit eingetragen.</p>';
     if (list.length > LIMIT) h += '<button class="link small" style="margin-bottom:14px" data-act="nursing-all">' + (S.allNursing ? 'Weniger anzeigen' : 'Alle ' + list.length + ' anzeigen') + '</button>';
-    if (n.before) h += '<div class="before"><p class="small">' + (n.inNight ? 'Letzte Stillmahlzeit der Nacht' + (now ? '' : ' davor') : 'Letzte Stillmahlzeit davor') + '</p>' + nursingRow(n.before) + '</div>';
+    if (before.length) h += '<div class="before"><p class="small">' + (before.length > 1 ? 'Letzte Mahlzeiten' : before[0].kind === 'bottle' ? 'Letztes Fläschchen' : 'Letzte Stillmahlzeit') +
+      (n.inNight ? ' der Nacht' : '') + (now && n.inNight ? '' : ' davor') + '</p>' + before.map(nursingRow).join('') + '</div>';
     return h + '</section>';
   }
 
@@ -1416,7 +1425,7 @@ var KR = (function () {
       var s = st[x], n = KR.nursingDay(d, x, S.now);
       return '<section class="tile"><div class="spread"><h3>' + esc(fmtDay(x, { day: 'numeric', month: 'long' })) + '</h3><span class="small">' +
         (s.complete ? '✓ Vollständig' : 'Teilweise / nicht erfasst') + '</span></div><dl class="facts">' +
-        '<dt>Stillmahlzeiten</dt><dd>' + (n.list.length || '–') + '</dd>' +
+        '<dt>Stillmahlzeiten</dt><dd>' + (n.breast || '–') + '</dd>' +
         (n.left || n.right ? '<dt>Davon links / rechts</dt><dd>' + n.left + ' / ' + n.right + '</dd>' : '') +
         (n.timed ? '<dt>Stillzeit erfasst</dt><dd>' + KR.duration(n.ms) + '</dd>' : '') +
         '<dt>Schlaf aufgezeichnet</dt><dd>' + KR.duration(s.sleep) + '</dd>' +
