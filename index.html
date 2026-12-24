@@ -100,6 +100,10 @@
   .quick button:disabled { cursor: default; }
   .quick .ico { font-size: 24px; line-height: 1; }
   .nursing { margin-top: 10px; }
+  .nursing + .before, .muted + .before { border-top: 1px solid var(--line); }
+  .before { padding-top: 12px; }
+  .before > .small { margin: 0; }
+  .before .nurse { border-top: 0; }
   .nurse { display: flex; align-items: center; gap: 14px; width: 100%; text-align: left; background: none; border: 0;
     border-top: 1px solid var(--line); padding: 10px 0; cursor: pointer; }
   .nurse:first-child { border-top: 0; }
@@ -120,25 +124,6 @@
   .metric { background: var(--card); border-radius: var(--radius); padding: 22px; }
   .metric .label { font-size: 14px; color: var(--muted); font-weight: 500; }
   .metric .value { font-size: 30px; font-weight: 700; letter-spacing: -0.03em; margin: 6px 0 2px; white-space: nowrap; }
-
-  /* Zeitleiste */
-  .timeline { position: relative; height: 30px; border-radius: 8px; overflow: hidden; background-color: var(--soft);
-    background-image: repeating-linear-gradient(135deg, transparent 0 5px, var(--card) 5px 7px); }
-  .timeline span { position: absolute; top: 0; height: 100%; }
-  .timeline .sleep, .legend i.sleep { background: var(--sleep); }
-  .timeline .awake, .legend i.awake { background: var(--awake); }
-  .axis { position: relative; height: 18px; font-size: 11px; color: var(--muted); margin-top: 4px; }
-  .axis span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
-  .axis span:first-child { transform: none; }
-  .axis span:last-child { transform: translateX(-100%); }
-  .legend { display: flex; gap: 16px; font-size: 13px; color: var(--muted); margin: 10px 0 4px; flex-wrap: wrap; }
-  .legend span { display: inline-flex; align-items: center; gap: 6px; }
-  .legend i { width: 11px; height: 11px; border-radius: 3px; display: inline-block; }
-  .legend i.unknown { background: var(--soft); border: 1px dashed var(--muted); }
-  .week-row { display: grid; grid-template-columns: 88px 1fr 46px; gap: 12px; align-items: center; margin-bottom: 10px; }
-  .week-row .day { font-size: 14px; font-weight: 600; text-align: left; }
-  .week-row .state { font-size: 13px; color: var(--muted); text-align: right; }
-  .week-row .state.done { color: var(--ok); font-weight: 700; }
 
   /* Einträge */
   .events { margin-top: 14px; }
@@ -260,7 +245,6 @@
     .tabbar button { display: flex; flex-direction: column; align-items: center; gap: 2px; font-size: 11px; padding: 4px 0; }
     .tabbar button .ico { font-size: 22px; line-height: 1.1; }
     .tabbar button.on { color: var(--accent); }
-    .week-row { grid-template-columns: 70px 1fr 40px; gap: 8px; }
     .busy { bottom: 96px; }
   }
 </style>
@@ -453,6 +437,47 @@ var KR = (function () {
     var open = nights.some(function (x) { return x.end === null; });
     var last = nights.reduce(function (m, x) { return x.end !== null && x.end <= now + 1000 ? Math.max(m, x.end) : m; }, 0);
     return now - last <= (open ? 1.5 : 1) * DAY ? last : dayBounds(dateKey(now, data.zone), data.zone)[0];
+  }
+
+  /** Morgen eines vergangenen Tages: Ende der Nachtruhe, die vor Mittag begonnen hat; null ohne solche Nacht. */
+  function wakeTime(data, day) {
+    var noon = wallTime(day + 'T12:00', data.zone);
+    return data.intervals.reduce(function (m, x) {
+      return x.kind === 'night' && x.end !== null && x.start < noon && dateKey(x.end, data.zone) === day ? Math.max(m || 0, x.end) : m;
+    }, null);
+  }
+
+  /**
+   * Zeitraum eines Tages für Still- und Schlafübersicht: vom Ende der Nachtruhe bis zum Ende der nächsten.
+   * Der heutige Tag und ein Tag, dessen Nacht noch läuft, sind nach hinten offen.
+   */
+  function dayWindow(data, day, now) {
+    if (day >= dateKey(now, data.zone)) return [dayStart(data, now), Infinity];
+    var b = dayBounds(day, data.zone), wake = wakeTime(data, day), next = wakeTime(data, shiftDay(day, 1));
+    var open = data.intervals.some(function (x) { return x.kind === 'night' && x.end === null && x.start >= b[0] && x.start < b[1]; });
+    return [wake === null ? b[0] : wake, next !== null ? next : open ? Infinity : b[1]];
+  }
+
+  /**
+   * Stillmahlzeiten eines Tages, die neueste zuerst. before ist die letzte Mahlzeit davor (höchstens 24 Stunden),
+   * damit die zuletzt gegebene Seite sichtbar bleibt; inNight sagt, ob sie in einer Nachtruhe lag.
+   */
+  function nursingDay(data, day, now) {
+    var w = dayWindow(data, day, now), all = nursing(data);
+    var list = all.filter(function (f) { return f.at < w[1] && (f.at >= w[0] || (f.end === null && w[1] === Infinity)); });
+    var before = all.filter(function (f) { return f.at < w[0] && f.at >= w[0] - DAY && list.indexOf(f) < 0; })[0] || null;
+    var count = function (side) { return list.filter(function (f) { return feedSide(f) === side; }).length; };
+    return { list: list, before: before, left: count('L'), right: count('R'),
+      inNight: !!before && data.intervals.some(function (x) { return x.kind === 'night' && x.start <= before.at && (x.end === null || x.end > before.at); }),
+      ms: list.reduce(function (sum, f) { return sum + (nursingMs(f, now) || 0); }, 0),
+      timed: list.filter(function (f) { return f.end !== undefined; }).length };
+  }
+
+  /** Schlafzeiten eines Tages, die neueste zuerst. */
+  function sleepDay(data, day, now) {
+    var w = dayWindow(data, day, now);
+    return data.intervals.filter(function (x) { return x.kind === 'sleep' && x.start < w[1] && (x.end === null || x.end > w[0]); })
+      .sort(function (a, b) { return b.start - a.start; });
   }
 
   // -------------------------------------------------------------------------
@@ -781,7 +806,7 @@ var KR = (function () {
   return {
     emptyData: emptyData, uid: uid, dateKey: dateKey, shiftDay: shiftDay, wallTime: wallTime, localInput: localInput,
     feedSide: feedSide, nursing: nursing, nursingRunning: nursingRunning, toggleNursing: toggleNursing,
-    openPause: openPause, pauseMs: pauseMs, nursingMs: nursingMs, togglePause: togglePause, dayStart: dayStart, changes: changes, merge: merge, dayBounds: dayBounds, duration: duration, clock: clock, stats: stats, completeDays: completeDays, validate: validate,
+    openPause: openPause, pauseMs: pauseMs, nursingMs: nursingMs, togglePause: togglePause, dayStart: dayStart, dayWindow: dayWindow, nursingDay: nursingDay, sleepDay: sleepDay, changes: changes, merge: merge, dayBounds: dayBounds, duration: duration, clock: clock, stats: stats, completeDays: completeDays, validate: validate,
     parseBackup: parseBackup, invalidateChanges: invalidateChanges, rules: rules, rule: rule, sources: sources,
     guidance: guidance, comparison: comparison, average: average, decimal: decimal,
     FEEDING: FEEDING, FOCUS: FOCUS, FEASIBLE: FEASIBLE,
@@ -872,7 +897,7 @@ var KR = (function () {
   var S = {
     token: null, data: null, booting: true, allNursing: false, allSleep: false, busy: false, error: '', message: '',
     base: null, pending: false, syncing: false, offline: false, unsafe: false,
-    now: Date.now(), day: '', tab: 'today', modal: null, confirm: null, dark: store.get('dark') === '1', loginError: ''
+    now: Date.now(), day: '', open: '', tab: 'today', modal: null, confirm: null, dark: store.get('dark') === '1', loginError: ''
   };
   var msgTimer = null;
 
@@ -887,7 +912,11 @@ var KR = (function () {
   }
   function zone() { return S.data ? S.data.zone : 'Europe/Vienna'; }
   function today() { return KR.dateKey(S.now, zone()); }
+  /** Letzter Tag der Wochenansicht im Verlauf. */
   function selected() { return S.day || today(); }
+  /** Der gerade gezeigte Tag: auf der Startseite immer heute, sonst der geöffnete Tag oder das Ende der Woche. */
+  function shown() { return S.tab === 'today' ? today() : S.open || selected(); }
+  function openDay(day) { S.tab = 'history'; S.open = day; render(); window.scrollTo(0, 0); }
   function fmtDate(t, opts) { var o = { timeZone: zone() }; for (var k in opts) o[k] = opts[k]; return new Intl.DateTimeFormat('de-AT', o).format(t); }
   function fmtDay(day, opts) { var o = { timeZone: 'UTC' }; for (var k in opts) o[k] = opts[k]; return new Intl.DateTimeFormat('de-AT', o).format(Date.parse(day + 'T12:00Z')); }
   function running() { return S.data.intervals.filter(function (x) { return x.end === null && x.kind !== 'night'; })[0]; }
@@ -936,6 +965,11 @@ var KR = (function () {
     S.error = cleanError(e);
   }
 
+  /** Zusatz für Rückfragen, die das ganze Tagebuch betreffen und gerade nicht übertragen werden können. */
+  function laterNote() {
+    return isOffline() ? ' Du bist gerade ohne Internet: Auf diesem Handy gilt es sofort, auf den anderen nach der Übertragung. Was dort inzwischen neu eingetragen wurde, bleibt erhalten.' : '';
+  }
+
   function isOffline() { return S.offline || navigator.onLine === false; }
 
   /*
@@ -955,7 +989,6 @@ var KR = (function () {
       var c = JSON.parse(store.get('diary'));
       if (!c || !c.base || c.server !== (store.get('server') || '')) return;
       S.base = c.base; S.data = c.data || c.base; S.pending = !!c.data;
-      if (!S.day) S.day = KR.dateKey(Date.now(), S.data.zone);
     } catch (e) {}
   }
 
@@ -984,7 +1017,6 @@ var KR = (function () {
           S.pending = KR.changes(latest, S.data) > 0;
         } else S.data = latest;
         S.base = latest;
-        if (!S.day) S.day = KR.dateKey(Date.now(), latest.zone);
         persist();
       });
     };
@@ -1004,8 +1036,17 @@ var KR = (function () {
         return fetchLatest().then(function () { return S.pending ? step() : null; });
       });
     };
+    // Neuer Zugangscode und Abmeldungen, die ohne Internet vorgemerkt wurden.
+    var sendCode = function () {
+      var code = store.get('newcode');
+      if (!code) return null;
+      return call('apiChangeAccessCode', token, code).then(function () {
+        if (store.get('newcode') === code) store.set('newcode', null);
+        toast('Zugangscode geändert');
+      });
+    };
     S.syncing = true; renderQuiet();
-    syncRun = Promise.resolve().then(step).then(function () { S.offline = false; }, function (e) {
+    syncRun = Promise.resolve().then(step).then(sendCode).then(function () { S.offline = false; }, function (e) {
       var m = String(e && e.message || e);
       if (m.indexOf('STALE') >= 0) return;
       if (/NET:|NetworkError/.test(m)) { S.offline = true; if (!S.data) S.error = cleanError(e); return; }
@@ -1018,10 +1059,17 @@ var KR = (function () {
     return syncRun;
   }
 
+  /** Meldet dieses Gerät am Server ab, auch wenn das Abmelden ohne Internet geschah. */
+  function sendLogout() {
+    var token = store.get('revoke');
+    if (!token || S.token || S.busy) return;
+    server('apiLogout', token).then(function () { if (store.get('revoke') === token) store.set('revoke', null); }, function () {});
+  }
+
   /** Schmaler Hinweis, solange kein Internet da ist. */
   function offlineBar() {
     if (!isOffline()) return '';
-    var n = S.pending ? KR.changes(S.base, S.data) : 0;
+    var n = (S.pending ? KR.changes(S.base, S.data) : 0) + (store.get('newcode') ? 1 : 0);
     return '<div class="offline" role="status">Ohne Internet · ' + (S.unsafe && n ? 'Bitte die App offen lassen, bis die Verbindung zurück ist.' :
       n ? (n === 1 ? '1 Änderung wird' : n + ' Änderungen werden') + ' nachgetragen' : 'Eintragen geht trotzdem') + '</div>';
   }
@@ -1041,7 +1089,7 @@ var KR = (function () {
       urlToken = fromUrl || null;
       S.booting = false;
       S.token = urlToken || store.get('token');
-      if (!S.token) { render(); return; }
+      if (!S.token) { render(); sendLogout(); return; }
       if (!urlToken) rememberInUrl(S.token);
       restoreDiary(); render(); sync();
     };
@@ -1053,6 +1101,7 @@ var KR = (function () {
   function login(code) {
     S.loginError = ''; S.busy = true; render();
     server('apiLogin', code, urlToken || store.get('last')).then(function (token) {
+      store.set('revoke', null);
       S.token = token; store.set('token', token); store.set('last', token); urlToken = token; rememberInUrl(token);
       S.busy = false; restoreDiary(); render(); sync();
     }).catch(function (e) { S.busy = false; S.loginError = cleanError(e); render(); });
@@ -1062,7 +1111,8 @@ var KR = (function () {
   function logoutLocal() {
     // Noch nicht übertragene Einträge bleiben gespeichert und werden nach der nächsten Anmeldung nachgetragen.
     if (!S.pending) store.set('diary', null);
-    S.token = null; store.set('token', null); S.data = null; S.base = null; S.pending = false; S.offline = false; S.modal = null; S.confirm = null; render();
+    store.set('newcode', null);
+    S.token = null; store.set('token', null); S.data = null; S.base = null; S.pending = false; S.offline = false; S.open = ''; S.modal = null; S.confirm = null; render();
   }
 
   function summaryRows(d) {
@@ -1157,31 +1207,17 @@ var KR = (function () {
   // Bausteine
   // -------------------------------------------------------------------------
 
-  function timeline(day) {
-    var b = KR.dayBounds(day, zone()), a = b[0], z = b[1], span = z - a, now = S.now;
-    var bars = S.data.intervals.filter(function (x) { return x.kind !== 'night' && x.start < z && (x.end == null ? now : x.end) > a; })
-      .map(function (x) {
-        var s = Math.max(a, x.start), e = Math.min(z, x.end == null ? now : x.end);
-        return '<span class="' + x.kind + '" style="left:' + (100 * (s - a) / span) + '%;width:' + Math.max(0.3, 100 * (e - s) / span) +
-          '%" title="' + LABELS[x.kind] + ' ' + KR.clock(s, zone()) + '–' + KR.clock(e, zone()) + '"></span>';
-      }).join('');
-    return '<div class="timeline" role="img" aria-label="Schlaf- und Wachzeiten am ' + esc(day) + '">' + bars + '</div>';
-  }
+  var historyScroll = 0;
 
-  function axis(day) {
-    var b = KR.dayBounds(day, zone()), a = b[0], span = b[1] - a;
-    return '<div class="axis" aria-hidden="true">' + [0, 6, 12, 18, 24].map(function (h) {
-      var t;
-      if (h === 24) t = b[1];
-      else { try { t = KR.wallTime(day + 'T' + (h < 10 ? '0' : '') + h + ':00', zone()); } catch (e) { t = a + h * 3600000; } }
-      return '<span style="left:' + (100 * (t - a) / span) + '%">' + (h === 24 ? '24' : (h < 10 ? '0' : '') + h) + '</span>';
-    }).join('') + '</div>';
+  /** Datum gewählt: Von der Startseite aus öffnet sich der Tag, im Verlauf wechselt der Tag oder die Woche. */
+  function pickDay(day) {
+    if (S.tab === 'today') { if (day !== today()) { historyScroll = 0; openDay(day); } return; }
+    if (S.open) S.open = day; else S.day = day === today() ? '' : day;
+    render();
   }
-
-  var legend = '<div class="legend"><span><i class="sleep"></i>Schlaf</span><span><i class="awake"></i>Wach erfasst</span><span><i class="unknown"></i>Nicht erfasst</span></div>';
 
   function datePicker() {
-    var d = selected(), t = today();
+    var d = shown(), t = today();
     return '<div class="datepick"><button data-act="day-prev" aria-label="Vorheriger Tag">‹</button>' +
       '<input type="date" data-act="day-set" value="' + d + '" max="' + t + '" aria-label="Datum auswählen">' +
       '<button data-act="day-next" aria-label="Nächster Tag"' + (d >= t ? ' disabled' : '') + '>›</button></div>';
@@ -1219,7 +1255,7 @@ var KR = (function () {
   }
 
   function viewToday() {
-    var d = S.data, g = KR.guidance(d, S.now), sum = KR.stats(d, selected(), S.now), r = running(), n = openNight(), active = activeStep();
+    var d = S.data, g = KR.guidance(d, S.now), r = running(), n = openNight(), active = activeStep();
     var months = d.profile ? Math.floor(g.age / 30.4375) : 0, name = d.profile ? esc(d.profile.name) : '';
     var h = '<section class="hero"><p class="eyebrow">' + esc(fmtDate(S.now, { weekday: 'long', day: 'numeric', month: 'long' })) + '</p>' +
       '<h1>' + (d.profile ? 'Ein neuer Tag mit ' + name + '.' : 'Raum für euren Rhythmus.') + '</h1>' +
@@ -1259,7 +1295,7 @@ var KR = (function () {
       (n ? 'Morgens aufstehen · Nacht beenden ›' : 'Nachtruhe beginnen ›') + '</button>' +
       (r ? '<button class="link" data-act="edit" data-id="' + r.id + '">Bearbeiten</button>' : '') + '</div></section>';
 
-    h += viewNursing() + viewSleeps();
+    h += viewNursing(today()) + viewSleeps(today());
     var steps = '<div class="grid2" style="margin-top:14px"><section class="tile"><p class="eyebrow">Euer nächster kleiner Schritt</p><h2>' +
       esc(g.blocked ? 'Heute zählt Begleitung.' : active ? KR.rule(active.rule).title : 'Erst verstehen. Dann verändern.') + '</h2><p class="muted">' +
       (g.blocked ? 'Bei Krankheit oder besonderen Vorgaben stehen Versorgung und fachliche Unterstützung im Vordergrund.' :
@@ -1272,6 +1308,12 @@ var KR = (function () {
     h += warningBox(g.warning);
 
     h += '<div class="section-head"><h2>Euer Tag im Überblick</h2>' + datePicker() + '</div>';
+    return h + dayDetails(today()) + steps;
+  }
+
+  /** Kennzahlen und alle Einträge eines Kalendertags. */
+  function dayDetails(day) {
+    var d = S.data, sum = KR.stats(d, day, S.now), h = '';
     var metric = function (label, value, detail) {
       return '<div class="metric"><div class="label">' + label + '</div><div class="value">' + value + '</div><div class="small">' + detail + '</div></div>';
     };
@@ -1281,11 +1323,11 @@ var KR = (function () {
       metric('Wachphasen nachts', sum.night ? sum.wakes : '–', sum.complete ? 'Nacht ab diesem Datum' : 'Unvollständige Erfassung') +
       metric('Mahlzeiten nachts', sum.night ? sum.feeds : '–', 'Stillen und Fläschchen') + '</div>';
 
-    var b = KR.dayBounds(selected(), d.zone);
+    var b = KR.dayBounds(day, d.zone);
     var events = d.intervals.filter(function (x) { return x.start < b[1] && (x.end == null ? S.now : x.end) > b[0]; })
       .concat(d.feeds.filter(function (x) { return x.at >= b[0] && x.at < b[1]; }))
       .sort(function (x, y) { return ('at' in y ? y.at : y.start) - ('at' in x ? x.at : x.start); });
-    h += '<section class="tile" style="margin-top:14px"><div class="spread"><h2>Die kleinen Momente</h2></div>' + timeline(selected()) + axis(selected()) + legend +
+    h += '<section class="tile" style="margin-top:14px"><div class="spread"><h2>Die kleinen Momente</h2><span class="small">0 bis 24 Uhr</span></div>' +
       '<div class="chips">' + [['sleep'], ['awake'], ['night'], ['breast', 'L'], ['breast', 'R'], ['bottle']].map(function (k) {
         return '<button class="chip" data-act="entry" data-kind="' + k[0] + '"' + (k[1] ? ' data-side="' + k[1] + '"' : '') + '>+ ' + LABELS[k[0]] + (k[1] ? ' ' + k[1] : '') + '</button>';
       }).join('') + '</div>';
@@ -1305,25 +1347,36 @@ var KR = (function () {
     h += '<div class="spread" style="border-top:1px solid var(--line);padding-top:14px;margin-top:6px"><span class="small">' +
       (sum.complete ? '✓ Tag und Nacht vollständig' : 'Lücken bleiben offen – ohne Bewertung.') + '</span>' +
       '<button class="link small" data-act="modal" data-type="context">Tagesnotiz & Vollständigkeit ›</button></div></section>';
-    return h + steps;
+    return h;
   }
 
-  /** Stillübersicht: Stillmahlzeiten seit dem Ende der letzten Nachtruhe, die neueste zuoberst. */
-  function viewNursing() {
+  /** Ein vergangener Tag, aufgebaut wie die Startseite. */
+  function viewDay(day) {
+    return '<section class="hero"><button class="link" data-act="day-close">‹ Verlauf</button><h1 style="margin-top:10px">' +
+      esc(fmtDay(day, { weekday: 'long', day: 'numeric', month: 'long' })) + '</h1></section>' +
+      '<div class="row" style="justify-content:center;margin-bottom:14px">' + datePicker() + '</div>' +
+      viewNursing(day) + viewSleeps(day) + '<div class="section-head"><h2>Der Tag im Überblick</h2></div>' + dayDetails(day);
+  }
+
+  /** Eine Zeile der Stillübersicht. */
+  function nursingRow(f) {
+    var side = KR.feedSide(f), note = noteOf(f), z = zone();
+    return '<button class="nurse" data-act="edit" data-id="' + esc(f.id) + '"><span class="side">' + (side || '–') + '</span>' +
+      '<span class="main"><strong>' + KR.clock(f.at, z) + ('end' in f ? ' – ' + (f.end ? KR.clock(f.end, z) : 'läuft') : ' Uhr') + '</strong>' +
+      ('end' in f ? '<span class="note">' + nursingDetail(f) + '</span>' : '') + (note ? '<span class="note">' + esc(note) + '</span>' : '') + '</span>' +
+      '<span class="small">' + esc(dayName(f.at)) + '</span></button>';
+  }
+
+  /** Stillübersicht eines Tages, die neueste Mahlzeit zuoberst; darunter die letzte der Nacht davor. */
+  function viewNursing(day) {
     if (!S.data.profile) return '';
-    var all = KR.nursing(S.data), z = zone(), LIMIT = 8, from = KR.dayStart(S.data, S.now);
-    var list = all.filter(function (f) { return f.at >= from || f.end === null || f.end > from; });
+    var now = day === today(), n = KR.nursingDay(S.data, day, S.now), list = n.list, LIMIT = now ? 8 : Infinity, all = now ? KR.nursing(S.data) : [];
     var h = '<section class="tile"><div class="spread"><h2>Stillübersicht</h2>' +
       (all.length ? '<span class="small">' + (KR.nursingRunning(S.data) ? 'Läuft gerade' : 'Zuletzt vor ' + KR.duration(S.now - all[0].at)) + '</span>' : '') + '</div>';
-    if (!list.length) return h + '<p class="muted" style="margin-bottom:0">Heute noch keine Stillmahlzeit eingetragen.</p></section>';
-    h += '<div class="nursing">' + (S.allNursing ? list : list.slice(0, LIMIT)).map(function (f) {
-      var side = KR.feedSide(f), note = noteOf(f);
-      return '<button class="nurse" data-act="edit" data-id="' + esc(f.id) + '"><span class="side">' + (side || '–') + '</span>' +
-        '<span class="main"><strong>' + KR.clock(f.at, z) + ('end' in f ? ' – ' + (f.end ? KR.clock(f.end, z) : 'läuft') : ' Uhr') + '</strong>' +
-        ('end' in f ? '<span class="note">' + nursingDetail(f) + '</span>' : '') + (note ? '<span class="note">' + esc(note) + '</span>' : '') + '</span>' +
-        '<span class="small">' + esc(dayName(f.at)) + '</span></button>';
-    }).join('') + '</div>';
-    if (list.length > LIMIT) h += '<button class="link small" data-act="nursing-all">' + (S.allNursing ? 'Weniger anzeigen' : 'Alle ' + list.length + ' anzeigen') + '</button>';
+    h += list.length ? '<div class="nursing">' + (S.allNursing ? list : list.slice(0, LIMIT)).map(nursingRow).join('') + '</div>'
+      : '<p class="muted"' + (n.before ? '' : ' style="margin-bottom:0"') + '>' + (now ? 'Heute noch keine' : 'Keine') + ' Stillmahlzeit eingetragen.</p>';
+    if (list.length > LIMIT) h += '<button class="link small" style="margin-bottom:14px" data-act="nursing-all">' + (S.allNursing ? 'Weniger anzeigen' : 'Alle ' + list.length + ' anzeigen') + '</button>';
+    if (n.before) h += '<div class="before"><p class="small">' + (n.inNight ? 'Letzte Stillmahlzeit der Nacht' + (now ? '' : ' davor') : 'Letzte Stillmahlzeit davor') + '</p>' + nursingRow(n.before) + '</div>';
     return h + '</section>';
   }
 
@@ -1333,15 +1386,14 @@ var KR = (function () {
     return d === t ? 'Heute' : d === KR.shiftDay(t, -1) ? 'Gestern' : fmtDay(d, { weekday: 'short', day: '2-digit', month: '2-digit' });
   }
 
-  /** Schlafübersicht: Schlaf seit dem Ende der letzten Nachtruhe, der neueste zuoberst. */
-  function viewSleeps() {
+  /** Schlafübersicht eines Tages, der neueste Schlaf zuoberst. */
+  function viewSleeps(day) {
     if (!S.data.profile) return '';
-    var z = zone(), LIMIT = 8, from = KR.dayStart(S.data, S.now);
-    var all = S.data.intervals.filter(function (x) { return x.kind === 'sleep'; }).sort(function (a, b) { return b.start - a.start; });
-    var list = all.filter(function (x) { return x.end === null || x.end > from; });
+    var now = day === today(), z = zone(), LIMIT = now ? 8 : Infinity, list = KR.sleepDay(S.data, day, S.now);
+    var all = now ? S.data.intervals.filter(function (x) { return x.kind === 'sleep'; }).sort(function (a, b) { return b.start - a.start; }) : [];
     var h = '<section class="tile"><div class="spread"><h2>Schlafübersicht</h2>' +
       (all.length ? '<span class="small">' + (all[0].end === null ? 'Schläft gerade' : 'Zuletzt vor ' + KR.duration(S.now - all[0].end)) + '</span>' : '') + '</div>';
-    if (!list.length) return h + '<p class="muted" style="margin-bottom:0">Heute noch kein Schlaf eingetragen.</p></section>';
+    if (!list.length) return h + '<p class="muted" style="margin-bottom:0">' + (now ? 'Heute noch kein' : 'Kein') + ' Schlaf eingetragen.</p></section>';
     h += '<div class="nursing">' + (S.allSleep ? list : list.slice(0, LIMIT)).map(function (x) {
       return '<button class="nurse" data-act="edit" data-id="' + esc(x.id) + '"><span class="side">' + ICONS.sleep + '</span>' +
         '<span class="main"><strong>' + KR.clock(x.start, z) + ' – ' + (x.end === null ? 'läuft' : KR.clock(x.end, z)) + '</strong>' +
@@ -1353,28 +1405,26 @@ var KR = (function () {
   }
 
   function viewHistory() {
+    if (S.open) return viewDay(S.open);
     var d = S.data, days = [];
     for (var i = 6; i >= 0; i--) days.push(KR.shiftDay(selected(), -i));
     var st = {}; days.forEach(function (x) { st[x] = KR.stats(d, x, S.now); });
     var h = '<section class="hero"><p class="eyebrow">Verstehen statt bewerten</p><h1>Euer Rhythmus im Verlauf.</h1>' +
       '<p class="sub">Sieben Tage, viele kleine Beobachtungen.</p></section><div class="row" style="justify-content:center;margin-bottom:14px">' + datePicker() + '</div>';
-    h += '<section class="tile"><div class="spread"><h2>Schlaf über den Tag</h2><span class="small">' + esc(d.zone) + '</span></div><div style="margin-top:16px">' +
-      days.map(function (x) {
-        return '<div class="week-row"><button class="link day" data-act="goto-day" data-day="' + x + '">' + esc(fmtDay(x, { weekday: 'short', day: '2-digit', month: '2-digit' })) +
-          '</button>' + timeline(x) + '<span class="state' + (st[x].complete ? ' done' : '') + '">' + (st[x].complete ? '✓' : 'offen') + '</span></div>';
-      }).join('') + '<div class="week-row" style="margin:0"><span></span>' + axis(selected()) + '<span></span></div></div>' + legend +
-      '<p class="small">Die Breite zeigt den Zeitanteil am jeweiligen Kalendertag. Tage mit Zeitumstellung haben 23 oder 25 Stunden. Keine Messung von Tiefschlaf oder Schlafzyklen.</p></section>';
     h += '<div class="grid2">' + days.slice().reverse().map(function (x) {
-      var s = st[x];
+      var s = st[x], n = KR.nursingDay(d, x, S.now);
       return '<section class="tile"><div class="spread"><h3>' + esc(fmtDay(x, { day: 'numeric', month: 'long' })) + '</h3><span class="small">' +
         (s.complete ? '✓ Vollständig' : 'Teilweise / nicht erfasst') + '</span></div><dl class="facts">' +
+        '<dt>Stillmahlzeiten</dt><dd>' + (n.list.length || '–') + '</dd>' +
+        (n.left || n.right ? '<dt>Davon links / rechts</dt><dd>' + n.left + ' / ' + n.right + '</dd>' : '') +
+        (n.timed ? '<dt>Stillzeit erfasst</dt><dd>' + KR.duration(n.ms) + '</dd>' : '') +
         '<dt>Schlaf aufgezeichnet</dt><dd>' + KR.duration(s.sleep) + '</dd>' +
         '<dt>Längste Schlafstrecke nachts</dt><dd>' + (s.night ? KR.duration(s.longest) : '–') + '</dd>' +
         '<dt>Wachphasen / Mahlzeiten nachts</dt><dd>' + (s.night ? s.wakes + ' / ' + s.feeds : '–') + '</dd>' +
         '<dt>Wachzeit nachts erfasst</dt><dd>' + (s.night ? KR.duration(s.awakeTime) : '–') + '</dd>' +
         '<dt>Deine Belastung</dt><dd>' + (s.burden ? KR.burdens[s.burden - 1] : 'Nicht angegeben') + '</dd></dl>' +
         '<button class="link small" data-act="goto-day" data-day="' + x + '">Tag ansehen ›</button></section>';
-    }).join('') + '</div><p class="notice">Eine Nacht gehört zum Datum ihres Beginns. Nicht erfasste Zeiten werden nicht als Wachzeiten oder ausgefallene Mahlzeiten gewertet.</p>';
+    }).join('') + '</div><p class="notice">Stillmahlzeiten zählen vom Ende der Nachtruhe bis zum Ende der nächsten, der Schlaf von 0 bis 24 Uhr. Eine Nacht gehört zum Datum ihres Beginns. Nicht erfasste Zeiten werden nicht als Wachzeiten oder ausgefallene Mahlzeiten gewertet.</p>';
     return h;
   }
 
@@ -1465,8 +1515,9 @@ var KR = (function () {
       '<section class="tile"><h2>Zugang</h2><p class="small">Wer Link und Code kennt, kann das Tagebuch öffnen. Nach einer Änderung müssen sich alle anderen Geräte neu anmelden.</p>' +
       '<form data-form="code" class="row" style="margin-top:12px"><input class="input" style="flex:1;min-width:140px" name="code" type="password" inputmode="numeric" minlength="4" placeholder="Neuer Code" aria-label="Neuer Zugangscode">' +
       '<button class="btn gray"' + (S.busy ? ' disabled' : '') + '>Ändern</button></form>' +
+      (store.get('newcode') ? '<p class="small" style="margin:12px 0 0">Der neue Code ist vorgemerkt und gilt, sobald er übertragen ist. Bis dahin gilt der bisherige. <button class="link small" data-act="code-cancel">Verwerfen</button></p>' : '') +
       '<button class="link small" style="margin-top:14px" data-act="logout">Auf diesem Gerät abmelden</button></section></div></div>' +
-      '<section class="tile"><h2>Eure Daten</h2><p class="muted">Das Tagebuch wird bei jeder Änderung in eurem privaten Google Sheet „Kleine Ruhe – Daten“ gespeichert. Alle angemeldeten Geräte sehen denselben Stand. Ohne Internet, etwa im Flugmodus, bleiben Einträge auf diesem Handy und werden automatisch nachgetragen.</p>' +
+      '<section class="tile"><h2>Eure Daten</h2><p class="muted">Das Tagebuch wird bei jeder Änderung in eurem privaten Google Sheet „Kleine Ruhe – Daten“ gespeichert. Alle angemeldeten Geräte sehen denselben Stand. Ohne Internet, etwa im Flugmodus, bleiben alle Änderungen auf diesem Handy und werden automatisch nachgetragen.</p>' +
       '<div class="row" style="margin-top:16px"><button class="btn secondary" data-act="export">Sicherung herunterladen</button>' +
       '<label class="btn secondary">Sicherung wiederherstellen<input type="file" accept=".json,application/json" data-act="import" hidden></label>' +
       '<button class="btn danger" data-act="delete-all"' + (S.busy ? ' disabled' : '') + '>Alle Daten löschen</button></div>' +
@@ -1557,7 +1608,7 @@ var KR = (function () {
   }
 
   function modalContext(m) {
-    var c = m.extra.draft || (m.extra.draft = copy(contextFor(m.extra.day || selected())));
+    var c = m.extra.draft || (m.extra.draft = copy(contextFor(m.extra.day || shown())));
     var exists = S.data.contexts.some(function (x) { return x.date === c.date; });
     var opt = Object.keys(WARN).map(function (k) { return '<option value="' + k + '"' + (c.warning === k ? ' selected' : '') + '>' + WARN[k] + '</option>'; }).join('');
     var body = '<form data-form="context"><div class="group"><h3>Wie belastend war der Tag für dich?</h3>' + burdenPicker('burden', c.burden) + '</div><div class="group">' +
@@ -1704,7 +1755,7 @@ var KR = (function () {
     e.preventDefault();
     var d = S.data;
     switch (act) {
-      case 'tab': S.tab = el.getAttribute('data-tab'); render(); window.scrollTo(0, 0); break;
+      case 'tab': S.tab = el.getAttribute('data-tab'); S.open = ''; render(); window.scrollTo(0, 0); break;
       case 'toggle-dark': S.dark = !S.dark; store.set('dark', S.dark ? '1' : '0'); render(); break;
       case 'end-sleep': endSleep(); break;
       case 'nurse': toggleNursing(el.getAttribute('data-side')); break;
@@ -1716,13 +1767,15 @@ var KR = (function () {
       case 'sleep-all': S.allSleep = !S.allSleep; render(); break;
       case 'nursing-all': S.allNursing = !S.allNursing; render(); break;
       case 'edit': var ev = findEvent(el.getAttribute('data-id')); if (ev) openModal('entry', { kind: ev.kind, id: ev.id }); break;
-      case 'modal': openModal(el.getAttribute('data-type'), el.getAttribute('data-type') === 'context' ? { day: selected() } : {}); break;
-      case 'context-today': S.day = today(); openModal('context', { day: today() }); break;
+      case 'modal': openModal(el.getAttribute('data-type'), el.getAttribute('data-type') === 'context' ? { day: shown() } : {}); break;
+      case 'context-today': openModal('context', { day: today() }); break;
       case 'close': closeModal(); break;
-      case 'day-prev': S.day = KR.shiftDay(selected(), -1); render(); break;
-      case 'day-next': if (selected() < today()) { S.day = KR.shiftDay(selected(), 1); render(); } break;
-      case 'goto-day': S.day = el.getAttribute('data-day'); S.tab = 'today'; render(); window.scrollTo(0, 0); break;
+      case 'day-prev': pickDay(KR.shiftDay(shown(), -1)); break;
+      case 'day-next': if (shown() < today()) pickDay(KR.shiftDay(shown(), 1)); break;
+      case 'goto-day': historyScroll = window.scrollY; openDay(el.getAttribute('data-day')); break;
+      case 'day-close': S.open = ''; render(); window.scrollTo(0, historyScroll); break;
       case 'dismiss-error': S.error = ''; render(); break;
+      case 'code-cancel': store.set('newcode', null); render(); break;
       case 'reload': S.error = ''; render(); sync(); break;
       case 'burden-clear':
         var form = el.closest('form'); formDraft(form); S.modal.extra.draft.burden = null; render(); break;
@@ -1749,10 +1802,9 @@ var KR = (function () {
           return commit(n4, 'Tagesnotiz gelöscht', false).then(function (ok) { if (ok) S.modal = null; return ok; });
         }, 'Löschen'); break;
       case 'delete-all':
-        if (isOffline()) { S.error = 'Alles löschen geht nur mit Internet.'; render(); window.scrollTo(0, 0); break; }
-        ask('Alle Daten löschen?', 'Babyprofil, Tagebuch und Begleitung werden für alle Geräte aus dem Google Sheet entfernt. Ohne Sicherung können sie nicht wiederhergestellt werden.', function () {
+        ask('Alle Daten löschen?', 'Babyprofil, Tagebuch und Begleitung werden für alle Geräte aus dem Google Sheet entfernt. Ohne Sicherung können sie nicht wiederhergestellt werden.' + laterNote(), function () {
           var n5 = KR.emptyData(S.data.zone); n5.revision = S.data.revision;
-          return commit(n5, 'Alle Daten gelöscht', false).then(function (ok) { if (ok) { S.day = today(); S.tab = 'today'; } return ok; });
+          return commit(n5, 'Alle Daten gelöscht', false).then(function (ok) { if (ok) { S.day = ''; S.tab = 'today'; } return ok; });
         }, 'Alles löschen'); break;
       case 'export':
         var blob = new Blob([JSON.stringify(d, null, 2)], { type: 'application/json' });
@@ -1762,8 +1814,9 @@ var KR = (function () {
         toast('Sicherung erstellt. Sie enthält persönliche Daten.'); render(); break;
       case 'logout':
         ask('Auf diesem Gerät abmelden?', (S.pending ? 'Achtung: Einige Einträge sind noch nicht übertragen. Sie bleiben auf diesem Handy und werden nach der nächsten Anmeldung nachgetragen. ' : '') +
-          'Die Daten bleiben im Google Sheet. Zum erneuten Öffnen wird der Zugangscode gebraucht.', function () {
-          server('apiLogout', S.token).catch(function () {}); logoutLocal(); return Promise.resolve(true);
+          (store.get('newcode') ? 'Der neue Zugangscode ist noch nicht übertragen und wird verworfen. ' : '') +
+          'Die Daten bleiben im Google Sheet. Zum erneuten Öffnen werden der Zugangscode und Internet gebraucht.', function () {
+          store.set('revoke', S.token); logoutLocal(); sendLogout(); return Promise.resolve(true);
         }, 'Abmelden'); break;
       case 'confirm-no': if (!S.busy) { S.confirm = null; render(); } break;
       case 'confirm-yes':
@@ -1774,18 +1827,17 @@ var KR = (function () {
 
   document.addEventListener('change', function (e) {
     var el = e.target, act = el.getAttribute('data-act');
-    if (act === 'day-set') { if (el.value && el.value <= today()) { S.day = el.value; render(); } return; }
+    if (act === 'day-set') { if (el.value && el.value <= today()) pickDay(el.value); return; }
     if (act === 'dark') { S.dark = el.checked; store.set('dark', S.dark ? '1' : '0'); render(); return; }
     if (act === 'import') {
       var file = el.files && el.files[0]; el.value = '';
       if (!file) return;
-      if (isOffline()) { S.error = 'Eine Sicherung lässt sich nur mit Internet wiederherstellen.'; render(); window.scrollTo(0, 0); return; }
       if (file.size > 10000000) { S.error = 'Die Sicherung ist zu groß.'; render(); return; }
       file.text().then(function (text) {
         var imported = KR.parseBackup(text);
-        ask('Sicherung wiederherstellen?', 'Das aktuelle Tagebuch wird für alle Geräte durch diese Sicherung ersetzt. Erstelle bei Bedarf vorher eine Sicherung.', function () {
+        ask('Sicherung wiederherstellen?', 'Das aktuelle Tagebuch wird für alle Geräte durch diese Sicherung ersetzt. Erstelle bei Bedarf vorher eine Sicherung.' + laterNote(), function () {
           imported.revision = S.data.revision; imported.dark = false;
-          return commit(imported, 'Sicherung wiederhergestellt', false).then(function (ok) { if (ok) S.day = KR.dateKey(Date.now(), imported.zone); return ok; });
+          return commit(imported, 'Sicherung wiederhergestellt', false).then(function (ok) { if (ok) S.day = ''; return ok; });
         }, 'Ersetzen');
       }).catch(function (err) { S.error = cleanError(err); render(); });
       return;
@@ -1810,9 +1862,9 @@ var KR = (function () {
     if (type === 'code') {
       var code = String(fd.get('code') || '').trim();
       if (code.length < 4) { S.error = 'Der Code muss mindestens 4 Zeichen haben.'; render(); return; }
-      S.busy = true; render();
-      server('apiChangeAccessCode', S.token, code).then(function () { S.busy = false; toast('Zugangscode geändert'); render(); })
-        .catch(function (err) { S.busy = false; handleServerError(err); render(); });
+      store.set('newcode', code); form.reset(); S.error = '';
+      if (isOffline()) toast('Neuer Code gilt, sobald Internet da ist');
+      render(); sync();
       return;
     }
     if (type === 'profile') {
@@ -1884,12 +1936,14 @@ var KR = (function () {
     S.now = Date.now();
     var typing = document.activeElement && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
     if (S.data && !S.modal && !S.confirm && !S.busy && !typing) render();
-    if ((S.pending || S.offline) && document.visibilityState === 'visible') sync();
+    if (document.visibilityState !== 'visible') return;
+    if (S.pending || S.offline || store.get('newcode')) sync();
+    sendLogout();
   }, 30000);
   document.addEventListener('visibilitychange', function () {
-    if (document.visibilityState === 'visible') { S.now = Date.now(); sync(); }
+    if (document.visibilityState === 'visible') { S.now = Date.now(); sync(); sendLogout(); }
   });
-  window.addEventListener('online', sync);
+  window.addEventListener('online', function () { sync(); sendLogout(); });
   window.addEventListener('offline', renderQuiet);
 
   boot();
