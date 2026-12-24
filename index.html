@@ -970,7 +970,8 @@ var KR = (function () {
     return isOffline() ? ' Du bist gerade ohne Internet: Auf diesem Handy gilt es sofort, auf den anderen nach der Übertragung. Was dort inzwischen neu eingetragen wurde, bleibt erhalten.' : '';
   }
 
-  function isOffline() { return S.offline || navigator.onLine === false; }
+  /** Maßgeblich ist, ob der letzte Abgleich geklappt hat. navigator.onLine meldet auf iPhones teils fälschlich „offline“. */
+  function isOffline() { return S.offline; }
 
   /*
    * Jeder Eintrag gilt sofort auf diesem Handy und wird im Hintergrund ins Google Sheet übertragen.
@@ -1944,7 +1945,7 @@ var KR = (function () {
     if (document.visibilityState === 'visible') { S.now = Date.now(); sync(); sendLogout(); }
   });
   window.addEventListener('online', function () { sync(); sendLogout(); });
-  window.addEventListener('offline', renderQuiet);
+  window.addEventListener('offline', function () { S.offline = true; renderQuiet(); sync(); });
 
   boot();
 })();
